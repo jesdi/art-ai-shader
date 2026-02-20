@@ -55,6 +55,14 @@ const SURF_DIST: f32 = 0.001;
 const PI: f32 = 3.14159265359;
 
 // ============================================
+// MATERIAL STRUCT (distance + albedo color)
+// ============================================
+struct Material {
+  dist:  f32,
+  color: vec3f,
+};
+
+// ============================================
 // UTILITY FUNCTIONS
 // ============================================
 fn rotate2d(angle: f32) -> mat2x2f {
@@ -64,7 +72,7 @@ fn rotate2d(angle: f32) -> mat2x2f {
 }
 
 // ============================================
-// SDF PRIMITIVES
+// SDF PRIMITIVES  (return f32 distance only)
 // ============================================
 fn sdSphere(p: vec3f, r: f32) -> f32 {
   return length(p) - r;
@@ -98,76 +106,104 @@ fn sdCapsule(p: vec3f, a: vec3f, b: vec3f, r: f32) -> f32 {
 }
 
 // ============================================
-// SDF OPERATIONS
+// MATERIAL OPERATIONS  (combine Material pairs)
 // ============================================
-fn opUnion(d1: f32, d2: f32) -> f32 {
-  return min(d1, d2);
+
+// Union: keep the closer surface
+fn matUnion(a: Material, b: Material) -> Material {
+  if (a.dist < b.dist) { return a; } else { return b; }
 }
 
-fn opSubtract(d1: f32, d2: f32) -> f32 {
-  return max(-d1, d2);
+// Subtraction: d1 cut from d2
+fn matSubtract(d1: Material, d2: Material) -> Material {
+  var r = d2;
+  r.dist = max(-d1.dist, d2.dist);
+  return r;
 }
 
-fn opIntersect(d1: f32, d2: f32) -> f32 {
-  return max(d1, d2);
+// Intersection
+fn matIntersect(a: Material, b: Material) -> Material {
+  if (a.dist > b.dist) { return a; } else { return b; }
 }
 
+// Smooth union with color blend
+fn matSmoothUnion(a: Material, b: Material, k: f32) -> Material {
+  let h = clamp(0.5 + 0.5 * (b.dist - a.dist) / k, 0.0, 1.0);
+  var r: Material;
+  r.dist  = mix(b.dist,  a.dist,  h) - k * h * (1.0 - h);
+  r.color = mix(b.color, a.color, h);
+  return r;
+}
+
+// Legacy scalar operations (still usable inside LLM code)
+fn opUnion(d1: f32, d2: f32) -> f32       { return min(d1, d2); }
+fn opSubtract(d1: f32, d2: f32) -> f32    { return max(-d1, d2); }
+fn opIntersect(d1: f32, d2: f32) -> f32   { return max(d1, d2); }
 fn opSmoothUnion(d1: f32, d2: f32, k: f32) -> f32 {
   let h = clamp(0.5 + 0.5 * (d2 - d1) / k, 0.0, 1.0);
   return mix(d2, d1, h) - k * h * (1.0 - h);
 }
-
-fn opRound(d: f32, r: f32) -> f32 {
-  return d - r;
-}
-
-fn opRepeat(p: vec3f, c: vec3f) -> vec3f {
+fn opRound(d: f32, r: f32) -> f32         { return d - r; }
+fn opRepeat(p: vec3f, c: vec3f) -> vec3f  {
   return p - c * floor(p / c) - 0.5 * c;
 }
 
 // ============================================
 // SCENE DEFINITION (LLM generates this)
+// The function receives point p and must:
+//   - Build Material objects: Material(dist, color)
+//   - Combine them with matUnion / matSmoothUnion / etc.
+//   - Assign the final result to mat
 // ============================================
-fn sceneSDF(p: vec3f) -> f32 {
-  // Default scene: sphere on a plane
-  var d: f32 = MAX_DIST;
-  
+fn sceneSDF(p: vec3f) -> Material {
+  var mat: Material;
+  mat.dist  = MAX_DIST;
+  mat.color = vec3f(0.9, 0.85, 0.8); // default white/cream
+
   // LLM GENERATED SCENE CODE
   ${llmCode || `
-  // Default: floating sphere
-  let sphere = sdSphere(p - vec3f(0.0, 1.0, 0.0), 1.0);
-  let plane = sdPlane(p, vec3f(0.0, 1.0, 0.0), 0.0);
-  d = opUnion(sphere, plane);
+  // Default scene: white sphere on a grey plane
+  let sphereDist = sdSphere(p - vec3f(0.0, 1.0, 0.0), 1.0);
+  let planeDist  = sdPlane(p, vec3f(0.0, 1.0, 0.0), 0.0);
+
+  let sphere = Material(sphereDist, vec3f(0.9, 0.85, 0.8));
+  let plane  = Material(planeDist,  vec3f(0.4, 0.42, 0.45));
+  mat = matUnion(sphere, plane);
   `}
   // END LLM GENERATED CODE
-  
-  return d;
+
+  return mat;
 }
 
 // ============================================
 // RAYMARCHING ENGINE
 // ============================================
-fn rayMarch(ro: vec3f, rd: vec3f) -> f32 {
+fn rayMarch(ro: vec3f, rd: vec3f) -> Material {
   var d0: f32 = 0.0;
-  
+  var mat: Material;
+  mat.dist  = MAX_DIST;
+  mat.color = vec3f(0.0);
+
   for (var i: i32 = 0; i < MAX_STEPS; i++) {
-    let p = ro + rd * d0;
-    let dS = sceneSDF(p);
-    d0 += dS;
-    if (d0 > MAX_DIST || abs(dS) < SURF_DIST) {
+    let p  = ro + rd * d0;
+    let m  = sceneSDF(p);
+    d0    += m.dist;
+    if (d0 > MAX_DIST || abs(m.dist) < SURF_DIST) {
+      mat = m;
+      mat.dist = d0;
       break;
     }
   }
-  
-  return d0;
+
+  return mat;
 }
 
 fn getNormal(p: vec3f) -> vec3f {
   let e = 0.001;
   let n = vec3f(
-    sceneSDF(p + vec3f(e, 0.0, 0.0)) - sceneSDF(p - vec3f(e, 0.0, 0.0)),
-    sceneSDF(p + vec3f(0.0, e, 0.0)) - sceneSDF(p - vec3f(0.0, e, 0.0)),
-    sceneSDF(p + vec3f(0.0, 0.0, e)) - sceneSDF(p - vec3f(0.0, 0.0, e))
+    sceneSDF(p + vec3f(e, 0.0, 0.0)).dist - sceneSDF(p - vec3f(e, 0.0, 0.0)).dist,
+    sceneSDF(p + vec3f(0.0, e, 0.0)).dist - sceneSDF(p - vec3f(0.0, e, 0.0)).dist,
+    sceneSDF(p + vec3f(0.0, 0.0, e)).dist - sceneSDF(p - vec3f(0.0, 0.0, e)).dist
   );
   return normalize(n);
 }
@@ -177,7 +213,7 @@ fn getSoftShadow(ro: vec3f, rd: vec3f, mint: f32, maxt: f32, k: f32) -> f32 {
   var t: f32 = mint;
   
   for (var i: i32 = 0; i < 32; i++) {
-    let h = sceneSDF(ro + rd * t);
+    let h = sceneSDF(ro + rd * t).dist;
     res = min(res, k * h / t);
     t += clamp(h, 0.02, 0.25);
     if (res < 0.001 || t > maxt) {
@@ -194,7 +230,7 @@ fn getAO(p: vec3f, n: vec3f) -> f32 {
   
   for (var i: i32 = 1; i <= 5; i++) {
     let dist = step * f32(i);
-    ao += (dist - sceneSDF(p + n * dist)) / dist;
+    ao += (dist - sceneSDF(p + n * dist).dist) / dist;
   }
   
   return 1.0 - clamp(ao * 0.2, 0.0, 1.0);
@@ -222,12 +258,12 @@ fn main(@location(0) uv: vec2f) -> @location(0) vec4f {
   let rd = normalize(coord.x * right + coord.y * up + 1.5 * forward);
   
   // Raymarching
-  let d = rayMarch(camPos, rd);
+  let hit = rayMarch(camPos, rd);
   
   var color = vec3f(0.02, 0.02, 0.05); // Background
   
-  if (d < MAX_DIST) {
-    let p = camPos + rd * d;
+  if (hit.dist < MAX_DIST) {
+    let p = camPos + rd * hit.dist;
     let n = getNormal(p);
     
     // Lighting
@@ -246,14 +282,17 @@ fn main(@location(0) uv: vec2f) -> @location(0) vec4f {
     let shadow = getSoftShadow(p + n * 0.01, lightDir, 0.01, 10.0, 16.0);
     let ao = getAO(p, n);
     
-    // Final color
-    let ambient = vec3f(0.1, 0.12, 0.15);
-    let diffColor = vec3f(0.9, 0.85, 0.8);
+    // Material color from scene
+    let diffColor = hit.color;
     
-    color = ambient * ao + diffColor * diff * shadow + vec3f(1.0) * spec * shadow * 0.3;
+    // Final shading
+    let ambient = vec3f(0.1, 0.12, 0.15);
+    color = ambient * ao * diffColor
+          + diffColor * diff * shadow
+          + vec3f(1.0) * spec * shadow * 0.3;
     
     // Fog
-    let fog = 1.0 - exp(-d * 0.05);
+    let fog = 1.0 - exp(-hit.dist * 0.05);
     color = mix(color, vec3f(0.02, 0.02, 0.05), fog);
   }
   

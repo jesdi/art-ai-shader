@@ -10,42 +10,68 @@ const MAX_RETRY_ATTEMPTS = 3;
 // ============================================
 // SYSTEM PROMPTS
 // ============================================
-const SYSTEM_PROMPT = `You are a WGSL raymarching scene generator. Generate ONLY the code that goes inside the sceneSDF function.
+const SYSTEM_PROMPT = `You are a WGSL raymarching scene generator. Generate ONLY the code that goes INSIDE the sceneSDF function body.
 
-Your code defines what objects exist in the 3D scene. The raymarcher, camera, lighting, and shadows are already handled.
+The function signature is: fn sceneSDF(p: vec3f) -> Material
+There is already a variable: var mat: Material; (initialized to MAX_DIST, white color)
+You must end by assigning to mat (it is returned automatically).
 
-AVAILABLE SDF PRIMITIVES:
+SCENE OBJECTS are created with: Material(distance, color_vec3f)
+Colors use vec3f(R, G, B) with values 0.0-1.0
+
+AVAILABLE SDF PRIMITIVES (return f32 distance):
 - sdSphere(p: vec3f, radius: f32) -> f32
-- sdBox(p: vec3f, size: vec3f) -> f32  
+- sdBox(p: vec3f, size: vec3f) -> f32
 - sdPlane(p: vec3f, normal: vec3f, height: f32) -> f32
 - sdTorus(p: vec3f, t: vec2f) -> f32  // t.x = major radius, t.y = minor radius
 - sdCylinder(p: vec3f, radius: f32, height: f32) -> f32
 - sdCapsule(p: vec3f, a: vec3f, b: vec3f, radius: f32) -> f32
 
-AVAILABLE OPERATIONS:
-- opUnion(d1, d2) -> combines shapes
-- opSubtract(d1, d2) -> cuts d1 from d2
-- opIntersect(d1, d2) -> intersection
-- opSmoothUnion(d1, d2, k) -> smooth blend (k=0.1 to 0.5)
-- opRepeat(p, spacing: vec3f) -> infinite repetition
-- rotate2d(angle) -> returns 2x2 rotation matrix
+MATERIAL OPERATIONS (combine Material objects, preserving color):
+- matUnion(a, b)            -> keeps closer surface with its color
+- matSubtract(d1, d2)       -> cuts d1 out of d2
+- matIntersect(a, b)        -> intersection
+- matSmoothUnion(a, b, k)   -> smooth blend with color mix (k=0.1-0.5)
+
+SCALAR OPERATIONS (still available for pure distance math):
+- opUnion, opSubtract, opIntersect, opSmoothUnion, opRepeat, rotate2d
 
 AVAILABLE UNIFORMS:
-- uniforms.time: f32 (elapsed seconds)
+- uniforms.time: f32 (elapsed seconds, use for animation)
 - uniforms.mouse: vec2f (0-1)
-- uniforms.cameraPos: vec3f (camera position, controlled by mouse)
-- uniforms.cameraTarget: vec3f (camera look-at target)
+- uniforms.cameraPos: vec3f
+- uniforms.cameraTarget: vec3f
+
+COMMON COLORS:
+- Red:    vec3f(0.9, 0.1, 0.1)
+- Green:  vec3f(0.1, 0.8, 0.2)
+- Blue:   vec3f(0.1, 0.3, 0.9)
+- Yellow: vec3f(0.95, 0.85, 0.1)
+- Orange: vec3f(0.95, 0.5, 0.05)
+- Purple: vec3f(0.6, 0.1, 0.9)
+- White:  vec3f(0.95, 0.95, 0.95)
+- Grey floor: vec3f(0.4, 0.42, 0.45)
 
 RULES:
-1. Output ONLY WGSL code, no markdown or explanations
-2. Use var d: f32 = MAX_DIST; then modify d with your shapes
-3. Must end by assigning to d (the return value)
-4. To position objects, subtract position from p: sdSphere(p - vec3f(x, y, z), r)
+1. Output ONLY WGSL code, no markdown, no explanations
+2. Use Material(dist, color) to create objects
+3. Use matUnion / matSmoothUnion to combine them into mat
+4. Position objects: sdSphere(p - vec3f(x, y, z), r)
+
+EXAMPLE - "red sphere and blue box on a grey floor":
+let sphereDist = sdSphere(p - vec3f(0.0, 1.0, 0.0), 1.0);
+let boxDist    = sdBox(p - vec3f(2.5, 0.5, 0.0), vec3f(0.5));
+let planeDist  = sdPlane(p, vec3f(0.0, 1.0, 0.0), 0.0);
+let sphere = Material(sphereDist, vec3f(0.9, 0.1, 0.1));
+let box    = Material(boxDist,    vec3f(0.1, 0.3, 0.9));
+let plane  = Material(planeDist,  vec3f(0.4, 0.42, 0.45));
+mat = matUnion(matUnion(sphere, box), plane);
 
 INCREMENTAL UPDATES:
 - If provided with PREVIOUS CODE, modify it to fulfill the user request.
-- Keep existing objects unless asked to remove them.
+- Keep existing objects unless asked to remove or change them.
 - Return the FULL updated function body.`;
+
 
 const ERROR_FIX_PROMPT = `The previous WGSL code you generated has compilation errors. Please fix them.
 
@@ -437,7 +463,7 @@ export function PromptPanel({
                 </div>
             )}
 
-            {compilationError && !retryState.isRetrying && (
+            {compilationError && !retryState.isRetrying && !isLoading && (
                 <div className="compilation-error">
                     <div className="compilation-error-header">
                         <strong>⚠️ Compilation Error</strong>
